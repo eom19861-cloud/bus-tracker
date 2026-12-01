@@ -103,28 +103,76 @@
     return `${stationId}:${routeId}`;
   }
 
+  // 같은 버스로 보는 시간 폭.
+  // - 차량 번호가 있으면 20분 안의 같은 차량 = 같은 버스(같은 차량이 회차를 돌아 다시 오는 40분보다 짧게).
+  // - 차량 번호가 없는 기록(서버에서 받은 값)과 견줄 때만 3분 안이면 같은 버스로 본다.
+  const SAME_BUS_MS = 20 * 60 * 1000;
+  const MOVE_WINDOW_MS = 3 * 60 * 1000;
+
+  // 관측한 버스가 목록의 몇 번째 칸인지 찾는다. 차량 번호가 다르면 배차가 짧아도 다른 버스다.
+  function findBusIndex(list, item) {
+    if (item.plate) {
+      const byPlate = list.findIndex(
+        (x) => x.plate && x.plate === item.plate && Math.abs(x.t - item.t) < SAME_BUS_MS
+      );
+      if (byPlate >= 0) return byPlate;
+    }
+    return list.findIndex(
+      (x) => Math.abs(x.t - item.t) < MOVE_WINDOW_MS && (!item.plate || !x.plate || x.plate === item.plate)
+    );
+  }
+
+  // 한 정류장·노선의 도착 관측을 저장한다.
+  // - 같은 버스를 더 가까운 시점에 다시 보면 새 줄을 만들지 않고 그 버스의 시각·잔여석을 최신값으로 고친다.
+  //   (예전에는 3분 안이면 무조건 건너뛰어서, 05:59 로 찍힌 예상 시각이 실제 06:01 도착 뒤에도 그대로 남았다)
+  // - 차량 번호가 다르면 다른 버스로 따로 남긴다(예전에는 앞차 기록을 뒷차 예상 시각이 덮어썼다).
   function recordArrivals(stationId, arrivals) {
     if (!stationId || !Array.isArray(arrivals) || !arrivals.length) return;
     const now = Date.now();
     const store = loadStore();
     const cutoff = now - 80 * 86400000;
+    let touched = false;
     for (const a of arrivals) {
       if (!a?.routeId || a.flag === 'STOP') continue;
-      const sec = Number(a.etaSec1);
-      if (!Number.isFinite(sec) || sec < 0 || sec > 90) continue;
-      const t = now + sec * 1000;
-      const key = storeKey(stationId, a.routeId);
-      const list = Array.isArray(store[key]) ? store[key] : [];
-      const dup = list.some((item) => Math.abs(item.t - t) < 3 * 60 * 1000);
-      if (!dup) {
-        list.push({
-          t,
-          seats: Number.isFinite(Number(a.remainSeat1)) ? Number(a.remainSeat1) : null,
-        });
+      const observed = [
+        { eta: a.etaSec1, seats: a.remainSeat1, plate: a.plateNo1 },
+        { eta: a.etaSec2, seats: a.remainSeat2, plate: a.plateNo2 },
+      ];
+      for (const o of observed) {
+        // eta 가 없는 칸(null)은 "도착 정보 없음"이다. Number(null) === 0 으로 새지 않게 먼저 거른다.
+        if (o.eta == null) continue;
+        const sec = Number(o.eta);
+        if (!Number.isFinite(sec) || sec < 0 || sec > 90) continue;
+        const item = {
+          t: now + sec * 1000,
+          seats: o.seats == null || !Number.isFinite(Number(o.seats)) ? null : Number(o.seats),
+          eta: sec,
+          plate: o.plate ? String(o.plate) : null,
+        };
+        const key = storeKey(stationId, a.routeId);
+        const list = Array.isArray(store[key]) ? store[key] : [];
+        const idx = findBusIndex(list, item);
+        if (idx < 0) {
+          list.push(item);
+        } else {
+          // 기존 { t, seats } 형식에 eta·plate 를 더한 형태로 갱신한다(옛 항목과 하위 호환).
+          const prev = list[idx];
+          list[idx] = {
+            ...prev,
+            t: item.t,
+            seats: item.seats == null ? (prev.seats ?? null) : item.seats,
+            eta: item.eta,
+            plate: prev.plate || item.plate,
+          };
+        }
+        store[key] = list
+          .filter((x) => x && Number.isFinite(Number(x.t)) && Number(x.t) >= cutoff)
+          .sort((x, y) => x.t - y.t)
+          .slice(-400);
+        touched = true;
       }
-      store[key] = list.filter((item) => item.t >= cutoff).slice(-400);
     }
-    saveStore(store);
+    if (touched) saveStore(store);
   }
 
   function observedTimes(stationId, routeId, isoDate, hour) {

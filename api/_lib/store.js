@@ -8,6 +8,8 @@
 // - 그래도 사고로 한도를 넘지 않도록 월 업로드 상한(BLOB_MONTHLY_PUT_BUDGET, 기본 1,500)을 둔다.
 //   한도가 걸리면 저장을 건너뛰고 응답에 이유를 남긴다(앱은 계속 읽기/실시간 조회로 동작).
 import { put, get } from '@vercel/blob';
+import { HISTORY_KEEP_MS, historyKey, recordArrival } from '../../lib/arrival-history.mjs';
+import { DEFAULT_MIN_WRITE_INTERVAL_MS, gateAutoWrite } from '../../lib/write-gate.mjs';
 
 const STATE_PATH = 'bus-tracker/state.json';
 // 예전 버전이 남긴 파일들. state.json 이 없을 때만 한 번 읽어 데이터를 이어받는다.
@@ -17,10 +19,11 @@ const LEGACY_PATHS = {
   history: 'bus-tracker/history.json',
 };
 
-const HISTORY_KEEP_MS = 28 * 24 * 60 * 60 * 1000;
 const MONTHLY_PUT_BUDGET = Number(process.env.BLOB_MONTHLY_PUT_BUDGET || 1500);
 // 같은 함수가 짧은 시간에 여러 번 저장하지 않도록 하는 안전장치(수집 주기보다 짧게 둔다).
-const MIN_WRITE_INTERVAL_MS = Number(process.env.STATE_MIN_WRITE_INTERVAL_MS || 5 * 60 * 1000);
+const MIN_WRITE_INTERVAL_MS = Number(
+  process.env.STATE_MIN_WRITE_INTERVAL_MS || DEFAULT_MIN_WRITE_INTERVAL_MS
+);
 
 function hasBlob() {
   return Boolean(process.env.BLOB_READ_WRITE_TOKEN || process.env.BLOB_STORE_ID);
@@ -109,8 +112,10 @@ export function storeReady() {
 /**
  * state 를 저장한다. put 1회 = Advanced Operation 1건.
  * @param {object} state getState() 로 받은 상태 객체(그대로 갱신해서 넘긴다)
- * @param {{changed?: boolean, force?: boolean, auto?: boolean, minIntervalMs?: number}} opts
+ * @param {{changed?: boolean, force?: boolean, auto?: boolean, minIntervalMs?: number, bypassMinInterval?: boolean}} opts
  *   auto: 수집기(주기 수집) 저장. 이 경우에만 최소 저장 간격을 적용한다.
+ *   bypassMinInterval: 확정 시점(eta <= 90초)·새 버스 추가처럼 놓치면 다시 만들 수 없는 변화를
+ *     최소 간격을 건너뛰고 바로 저장한다(lib/write-gate.mjs 참조).
  * @returns {Promise<{written: boolean, reason?: string, count?: number, month?: string}>}
  */
 export async function saveState(state, opts = {}) {
@@ -134,10 +139,16 @@ export async function saveState(state, opts = {}) {
   if (writes.count >= MONTHLY_PUT_BUDGET) {
     return { written: false, reason: 'budget', count: writes.count, month, budget: MONTHLY_PUT_BUDGET };
   }
-  const minInterval = (opts.force || !opts.auto) ? 0 : (opts.minIntervalMs ?? MIN_WRITE_INTERVAL_MS);
-  const lastAuto = Number(state.lastAutoWriteAt) || 0;
-  if (minInterval > 0 && lastAuto && now - lastAuto < minInterval) {
-    return { written: false, reason: 'too-soon', count: writes.count, month };
+  const gate = gateAutoWrite({
+    now,
+    lastAutoWriteAt: state.lastAutoWriteAt,
+    auto: Boolean(opts.auto),
+    force: Boolean(opts.force),
+    bypassMinInterval: Boolean(opts.bypassMinInterval),
+    minIntervalMs: opts.minIntervalMs ?? MIN_WRITE_INTERVAL_MS,
+  });
+  if (!gate.allowed) {
+    return { written: false, reason: gate.reason, count: writes.count, month };
   }
 
   writes.count += 1;
@@ -184,47 +195,8 @@ export async function getApproachStore() {
   return state.approach;
 }
 
-export function historyKey(stationId, routeId) {
-  return `${stationId}|${routeId}`;
-}
+// 도착 기록은 lib/arrival-history.mjs 로 옮겼다(차량 번호 기준 구분·테스트 가능).
+// 기존 import 경로(`./_lib/store.js`)를 그대로 쓰도록 다시 내보낸다.
+export { HISTORY_KEEP_MS, historyKey, recordArrival };
 
-/**
- * 버스 도착 관측을 history 에 기록한다.
- * @returns {boolean} 새 도착 칸이 추가됐으면 true (같은 버스의 예상 시각 갱신이면 false)
- */
-export function recordArrival(store, {
-  stationId,
-  routeId,
-  routeName,
-  stationName,
-  atMs,
-  replaceWindowMs = 8 * 60 * 1000,
-}) {
-  if (!stationId || !routeId) return false;
-  const key = historyKey(stationId, routeId);
-  const entry = store[key] || {
-    stationId: String(stationId),
-    routeId: String(routeId),
-    routeName: routeName || String(routeId),
-    stationName: stationName || '',
-    arrivals: [],
-  };
-  entry.routeName = routeName || entry.routeName;
-  entry.stationName = stationName || entry.stationName;
-  const t = Number(atMs) || Date.now();
-  // 같은 버스의 예상 도착은 더 가까운 관측으로 시각만 갱신한다.
-  const near = entry.arrivals.findIndex((x) => Math.abs(Number(x) - t) < replaceWindowMs);
-  const added = near < 0;
-  if (!added) entry.arrivals[near] = t;
-  else entry.arrivals.push(t);
-  const cutoff = Date.now() - HISTORY_KEEP_MS;
-  entry.arrivals = entry.arrivals
-    .map(Number)
-    .filter((x) => Number.isFinite(x) && x >= cutoff)
-    .sort((a, b) => a - b);
-  if (entry.arrivals.length > 800) entry.arrivals = entry.arrivals.slice(-800);
-  store[key] = entry;
-  return added;
-}
-
-export { HISTORY_KEEP_MS, STATE_PATH, MONTHLY_PUT_BUDGET };
+export { STATE_PATH, MONTHLY_PUT_BUDGET };

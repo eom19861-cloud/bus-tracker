@@ -1,18 +1,23 @@
 // 즐겨찾기 정류장의 버스 도착을 주기적으로 관측해 Blob(state.json)에 쌓는다.
 //
-// Blob 사용량 원칙 (Hobby: Advanced Operations 월 2,000건)
-// - 호출 1회당 get 1회(state.json), put 은 "새 도착이 생겼을 때"만 1회.
+// Blob 사용량 원칙 (Hobby: Advanced Operations 월 2,000건, 이 코드의 안전 상한 1,500건)
+// - 호출 1회당 get 1회(state.json), put 은 "저장할 변화가 있을 때"만 1회.
 // - 예전에는 매 호출마다 approach·history 를 각각 put 해서 하루 수천 건을 썼다(90초 주기 × 2회 put).
 //   지금은 GitHub Action 이 평일 아침(05:00~07:00 KST)·저녁(16:00~18:00 KST) 창에서 90초 간격으로 호출하고,
-//   저장은 변화가 있을 때만 일어난다.
+//   저장은 변화가 있을 때만 일어난다(일반 변화는 5분 쿨타임).
+// - 확정 시점(eta <= 90초)과 새 버스 추가는 쿨타임을 건너뛰고 바로 저장한다. 놓치면 그 시각을 다시 볼 수 없다.
+//   사용량 계산(평일 4시간 창 × 2회/일, 90초 간격 = 160회/일):
+//   일반 저장은 5분 쿨타임으로 시간당 최대 12회(하루 최대 48회), 여기에 창마다 몇 번뿐인
+//   확정·추가 저장(실측 창당 12~15회)을 더해도 월 1,200~1,400회로 1,500건 상한 안에 들어온다.
 //
 // 정류장별 수집 시간대 (집은 아침, 회사는 저녁)
 // - 05:00~06:59 KST: role 'home' 정류장만 조회·관측
 // - 16:00~17:59 KST: role 'work' 정류장만 조회·관측
 // - 그 외 시각: 크론 지연·수동 호출 등으로 왔더라도 정류장 조회 없이 바로 skipped 로 끝낸다.
 import { fetchStationArrivalsServer } from './_lib/gyeonggi.js';
-import { getState, saveState, recordArrival, storeReady } from './_lib/store.js';
+import { getState, saveState, storeReady } from './_lib/store.js';
 import { collectionRoleAt, kstHour } from '../lib/collection-window.mjs';
+import { observeArrivals } from '../lib/observe-arrivals.mjs';
 
 function authorized(req) {
   const secret = (process.env.CRON_SECRET || '').trim();
@@ -24,72 +29,6 @@ function authorized(req) {
   if (req.query?.secret === secret) return true;
   if (req.headers['x-vercel-cron'] === '1') return true;
   return false;
-}
-
-// 30분 간격 조회에서도 버스를 놓치지 않도록, 20분 안 버스는 바로 기록한다.
-const CAPTURE_SEC = 20 * 60;
-// 이 시간보다 오래된 approach 항목은 지운다.
-const APPROACH_KEEP_MS = 40 * 60 * 1000;
-
-/**
- * 도착 정보를 관측해 approach(진행 중인 버스)와 history(도착 기록)에 반영한다.
- * @returns {{changed: boolean, recorded: number}}
- */
-function observe(stationId, stationName, arrivals, approach, history) {
-  const now = Date.now();
-  let changed = false;
-  let recorded = 0;
-
-  for (const a of arrivals || []) {
-    if (a.flag === 'STOP') continue;
-    const candidates = [
-      { plate: a.plateNo1, eta: a.etaSec1 },
-      { plate: a.plateNo2, eta: a.etaSec2 },
-    ];
-    for (const c of candidates) {
-      if (!c.plate || c.eta == null || !Number.isFinite(c.eta) || c.eta < 0 || c.eta > CAPTURE_SEC) continue;
-      const key = `${stationId}|${a.routeId}|${c.plate}`;
-      const prev = approach[key];
-      // 더 가까워진 관측이 더 정확하다. 이미 90초 안으로 잠긴 시각은 유지한다.
-      const closer = !prev || (!prev.locked && c.eta <= prev.eta + 30);
-      const eta = closer ? c.eta : prev.eta;
-      const arriveAt = closer ? now + Math.round(c.eta) * 1000 : prev.arriveAt;
-      const locked = Boolean(prev?.locked) || c.eta <= 90;
-      if (!prev) changed = true;
-      else if (!prev.locked && locked) changed = true;
-      approach[key] = {
-        stationId: String(stationId),
-        routeId: String(a.routeId),
-        routeName: a.routeName || prev?.routeName || a.routeId,
-        stationName: stationName || prev?.stationName || '',
-        plate: c.plate,
-        eta,
-        arriveAt,
-        lastTs: now,
-        locked,
-      };
-      const added = recordArrival(history, {
-        stationId: String(stationId),
-        routeId: String(a.routeId),
-        routeName: approach[key].routeName,
-        stationName: approach[key].stationName,
-        atMs: arriveAt,
-      });
-      if (added) {
-        changed = true;
-        recorded += 1;
-      }
-    }
-  }
-
-  for (const [key, prev] of Object.entries(approach)) {
-    if (now - prev.lastTs > APPROACH_KEEP_MS) {
-      delete approach[key];
-      changed = true;
-    }
-  }
-
-  return { changed, recorded };
 }
 
 export default async function handler(req, res) {
@@ -150,6 +89,8 @@ export default async function handler(req, res) {
     const results = [];
     let changed = false;
     let recorded = 0;
+    // 확정 시점·새 버스 추가가 있으면 5분 쿨타임을 건너뛰고 바로 저장한다.
+    let bypassMinInterval = false;
 
     for (const st of windowStations) {
       const { arrivals, error, rateLimited } = await fetchStationArrivalsServer(
@@ -161,21 +102,29 @@ export default async function handler(req, res) {
         if (rateLimited) break;
         continue;
       }
-      const outcome = observe(String(st.stationId), st.name, arrivals, approach, history);
+      const outcome = observeArrivals({
+        stationId: String(st.stationId),
+        stationName: st.name,
+        arrivals,
+        approach,
+        history,
+      });
       if (outcome.changed) changed = true;
+      if (outcome.justLocked || outcome.added) bypassMinInterval = true;
       recorded += outcome.recorded;
       results.push({ stationId: st.stationId, arrivals: arrivals.length, recorded: outcome.recorded });
     }
 
     state.approach = approach;
     state.history = history;
-    const save = await saveState(state, { changed, auto: true });
+    const save = await saveState(state, { changed, auto: true, bypassMinInterval });
 
     return res.status(200).json({
       ok: true,
       windowRole,
       stations: results,
       recorded,
+      bypassMinInterval,
       historyKeys: Object.keys(history).length,
       approachKeys: Object.keys(approach).length,
       wrote: save.written,
