@@ -733,7 +733,7 @@
   </div>
 
   <script src="https://api.mapbox.com/mapbox-gl-js/v3.9.4/mapbox-gl.js"></script>
-  <script src="past-timetable.js?v=20261202"></script>
+  <script src="past-timetable.js?v=20261203"></script>
   <script>
     const STORAGE_KEY = 'bus-tracker-routes-v2';
     const SETTINGS_KEY = 'bus-tracker-settings-v1';
@@ -1622,6 +1622,7 @@
           data-open-timetable
           data-station-id="${escapeHtml(sid)}"
           data-station-name="${escapeHtml(stationName || '정류장')}"
+          data-station-role="${escapeHtml(role || '')}"
           data-route-id="${escapeHtml(routeId)}"
           data-prefer-route-ids="${escapeHtml(prefer)}">과거 시간표</button>` : '';
       const actions = sid ? `

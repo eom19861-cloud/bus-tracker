@@ -4,6 +4,18 @@
   // 열은 '가장 최근 날짜(또는 오늘)'부터 4주치를 보여 준다.
   const COLUMN_COUNT = 4;
 
+  // 수집 시간대 (lib/collection-window.mjs 와 같은 규칙).
+  // 집 정류장은 평일 아침에만, 회사 정류장은 평일 저녁에만 도착을 수집한다.
+  // 수집하지 않는 시간대를 시간 버튼으로 보여 주면 "그 시간에 버스가 안 왔다"로 오해하기 쉬워서 감춘다.
+  const COLLECTION_ROLES = {
+    home: { startHour: 5, endHour: 7, label: '평일 출근 05:00~07:00' },
+    work: { startHour: 16, endHour: 18, label: '평일 퇴근 16:00~18:00 · 잔여 좌석(도착→출발)' },
+  };
+  const STATION_ROLE_BY_ID = {
+    '233001450': 'home', // 솔빛마을.화성동탄중앙도서관
+    '101000337': 'work', // 명동성당
+  };
+
   const state = {
     open: false,
     loading: false,
@@ -11,6 +23,7 @@
     payload: null,
     stationId: '',
     stationName: '',
+    role: '',
     routeId: '',
     preferRouteIds: [],
     dow: 0,
@@ -103,6 +116,49 @@
     return `${stationId}:${routeId}`;
   }
 
+  // 이 정류장의 수집 시간대. role 이 없으면 정류장 ID 로 알아본다(모르면 null).
+  function collectionWindow(stationId, role) {
+    const resolved = role === 'home' || role === 'work'
+      ? role
+      : (STATION_ROLE_BY_ID[String(stationId || '')] || null);
+    const win = resolved ? COLLECTION_ROLES[resolved] : null;
+    if (!win) return { role: null, hours: [], label: '' };
+    const hours = [];
+    for (let h = win.startHour; h < win.endHour; h += 1) hours.push(h);
+    return { role: resolved, hours, label: win.label };
+  }
+
+  // 수집 시간대가 정해지지 않은 정류장은 실제 기록이 있는 시간만 보여 준다.
+  function observedHours(stationId, routeId) {
+    if (!stationId || !routeId) return [];
+    const list = loadStore()[storeKey(stationId, routeId)] || [];
+    const cutoff = Date.now() - 28 * 86400000;
+    const hours = new Set();
+    for (const item of list) {
+      const t = Number(item?.t);
+      if (!Number.isFinite(t) || t < cutoff) continue;
+      hours.add(kstParts(new Date(t)).hour);
+    }
+    return [...hours].sort((a, b) => a - b);
+  }
+
+  // 시간 버튼으로 보여 줄 시간 목록(수집 시간대 기준).
+  function visibleHours() {
+    const win = collectionWindow(state.stationId, state.role);
+    const hours = win.hours.length ? win.hours : observedHours(state.stationId, state.routeId);
+    return { ...win, hours };
+  }
+
+  // 시간 셀의 좌석 표시: 도착→출발, 도착만, 출발만.
+  function seatLabel(t) {
+    const arrive = t && t.arrive != null && Number.isFinite(Number(t.arrive)) ? Number(t.arrive) : null;
+    const depart = t && t.depart != null && Number.isFinite(Number(t.depart)) ? Number(t.depart) : null;
+    if (arrive != null && depart != null) return `${arrive}→${depart}석`;
+    if (arrive != null) return `${arrive}석`;
+    if (depart != null) return `${depart}석`;
+    return '';
+  }
+
   // 같은 버스로 보는 시간 폭.
   // - 차량 번호가 있으면 20분 안의 같은 차량 = 같은 버스(같은 차량이 회차를 돌아 다시 오는 40분보다 짧게).
   // - 차량 번호가 없는 기록(서버에서 받은 값)과 견줄 때만 3분 안이면 같은 버스로 본다.
@@ -153,7 +209,7 @@
         const list = Array.isArray(store[key]) ? store[key] : [];
         const idx = findBusIndex(list, item);
         if (idx < 0) {
-          list.push(item);
+          list.push({ ...item, arriveSeats: item.seats, departSeats: null });
         } else {
           // 기존 { t, seats } 형식에 eta·plate 를 더한 형태로 갱신한다(옛 항목과 하위 호환).
           const prev = list[idx];
@@ -161,6 +217,8 @@
             ...prev,
             t: item.t,
             seats: item.seats == null ? (prev.seats ?? null) : item.seats,
+            arriveSeats: item.seats == null ? (prev.arriveSeats ?? null) : item.seats,
+            departSeats: prev.departSeats ?? null,
             eta: item.eta,
             plate: prev.plate || item.plate,
           };
@@ -175,16 +233,22 @@
     if (touched) saveStore(store);
   }
 
+  // 한 시간(예: 5시 = 05:00~05:59)의 도착 기록.
+  // 시간 버튼이 수집 시간대의 시간(집 5·6시, 회사 16·17시)이라 한 시간씩 나눠야 같은 기록이 두 버튼에 겹치지 않는다.
   function observedTimes(stationId, routeId, isoDate, hour) {
     const list = loadStore()[storeKey(stationId, routeId)] || [];
     const start = Date.parse(`${isoDate}T${String(hour).padStart(2, '0')}:00:00+09:00`);
-    const end = start + 2 * 60 * 60 * 1000;
+    const end = start + 60 * 60 * 1000;
     return list
       .filter((item) => item.t >= start && item.t < end)
       .map((item) => {
         const p = kstParts(new Date(item.t));
         const hhmm = `${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`;
-        return { hhmm, min: p.hour * 60 + p.minute, last: false, predicted: false, seats: item.seats };
+        const arrive = Number.isFinite(Number(item.arriveSeats ?? item.seats))
+          ? Number(item.arriveSeats ?? item.seats)
+          : null;
+        const depart = Number.isFinite(Number(item.departSeats)) ? Number(item.departSeats) : null;
+        return { hhmm, min: p.hour * 60 + p.minute, last: false, predicted: false, arrive, depart };
       })
       .sort((a, b) => a.min - b.min);
   }
@@ -197,30 +261,36 @@
       );
       if (!r.ok) return;
       const data = await r.json();
+      const details = data?.seatDetails && typeof data.seatDetails === 'object' ? data.seatDetails : {};
       const store = loadStore();
       const key = storeKey(stationId, routeId);
       const list = Array.isArray(store[key]) ? store[key] : [];
       const cutoff = Date.now() - 80 * 86400000;
+      const num = (v) => (v != null && Number.isFinite(Number(v)) ? Number(v) : null);
       for (const raw of data.arrivals || []) {
         const t = Number(raw);
         if (!Number.isFinite(t) || t < cutoff) continue;
-        if (list.some((item) => Math.abs(item.t - t) < 2 * 60 * 1000)) continue;
-        list.push({ t, seats: null });
+        // 서버의 좌석 정보(도착 전·출발 후)를 같은 시각의 기록에 붙인다.
+        const detail = details[String(t)] || details[t] || null;
+        const arrive = num(detail?.arrive);
+        const depart = num(detail?.depart);
+        const idx = list.findIndex((item) => Math.abs(Number(item.t) - t) < 2 * 60 * 1000);
+        if (idx >= 0) {
+          if (arrive == null && depart == null) continue;
+          list[idx] = {
+            ...list[idx],
+            arriveSeats: arrive == null ? (list[idx].arriveSeats ?? null) : arrive,
+            departSeats: depart == null ? (list[idx].departSeats ?? null) : depart,
+          };
+          continue;
+        }
+        list.push({ t, seats: null, arriveSeats: arrive, departSeats: depart });
       }
       store[key] = list.sort((a, b) => a.t - b.t).slice(-400);
       saveStore(store);
     } catch {
       /* offline / not deployed */
     }
-  }
-
-  function timesFromHour(times, hour) {
-    const start = hour * 60;
-    const end = start + 120;
-    return (times || []).filter((t) => {
-      const m = t.min % (24 * 60);
-      return m >= start && m < end;
-    });
   }
 
   function injectStyle() {
@@ -432,21 +502,42 @@
       #past-tt .tt-col-h.today i { color: #8fb6ff; }
       #past-tt .tt-time {
         display: flex;
+        flex-direction: column;
         align-items: center;
         justify-content: center;
-        gap: 4px;
-        min-height: 44px;
-        padding: 0 2px;
+        gap: 1px;
+        min-height: 46px;
+        padding: 3px 1px;
         font-size: 15px;
+        line-height: 1.15;
         font-variant-numeric: tabular-nums;
         white-space: nowrap;
         color: #cfd6df;
+      }
+      #past-tt .tt-time .tt-hm {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+      }
+      #past-tt .tt-time .tt-seats {
+        display: block;
+        font-size: 10px;
+        line-height: 1.1;
+        color: #9aa3af;
+        letter-spacing: -0.02em;
+      }
+      #past-tt .tt-time.on .tt-seats { color: #8fb6ff; }
+      #past-tt .tt-time.empty {
+        color: #5f6672;
+        font-size: 11px;
+        letter-spacing: -0.03em;
       }
       #past-tt .tt-col.today .tt-time { font-weight: 500; }
       @media (max-width: 380px) {
         #past-tt .tt-col-h b { font-size: 11.5px; }
         #past-tt .tt-col-h i { font-size: 9.5px; }
-        #past-tt .tt-time { font-size: 13.5px; gap: 3px; }
+        #past-tt .tt-time { font-size: 13.5px; min-height: 44px; }
+        #past-tt .tt-time .tt-seats { font-size: 9.5px; }
       }
       #past-tt .tt-time.predicted { color: #9aa3af; }
       #past-tt .tt-time.on {
@@ -526,8 +617,7 @@
   }
 
   function pickDefaultHour() {
-    const day = state.payload?.byDay?.[state.dow];
-    const hours = day?.hours || [];
+    const hours = visibleHours().hours;
     if (!hours.length) {
       state.hour = kstParts().hour;
       return;
@@ -572,13 +662,14 @@
     }
 
     const day = p?.byDay?.[state.dow] || { times: [], hours: [] };
-    const hours = day.hours || [];
-    const scheduleSlice = timesFromHour(day.times || [], state.hour);
+    // 수집 시간대(집 5·6시, 회사 16·17시)만 시간 버튼으로 보여 준다.
+    const view = visibleHours();
+    const hours = view.hours;
 
+    // 관측 기록이 없는 날은 예상 시간표를 채우지 않는다(버스가 온 것처럼 오해하지 않게).
     const columns = buildColumns().map((col) => {
       const observed = observedTimes(state.stationId, state.routeId, col.iso, state.hour);
-      const times = observed.length ? observed : scheduleSlice;
-      return { ...col, times, observed: observed.length > 0 };
+      return { ...col, times: observed, observed: observed.length > 0 };
     });
 
     const rowCount = Math.max(1, ...columns.map((c) => c.times.length));
@@ -594,6 +685,15 @@
 
     const type = selected?.typeShort || '버스';
     const routeName = selected?.routeName || '';
+
+    const noteBits = [
+      view.label
+        ? `💡 수집 시간대: ${view.label}`
+        : '💡 이 정류장은 정해진 수집 시간대가 없어 실제 기록이 있는 시간만 보여 줍니다.',
+      '예상 시간표 없이 실제 도착 기록만 표시합니다.',
+    ];
+    const noteHtml = noteBits.map((s) => escapeHtml(s)).join(' ')
+      + (day.error ? ` ${escapeHtml(day.error)}` : '');
 
     body.innerHTML = `
       <div class="tt-station">
@@ -612,24 +712,28 @@
       <div class="tt-hours">
         ${hours.length
           ? hours.map((h) => `<button type="button" data-hour="${h}" class="${h === state.hour ? 'on' : ''}">${h}시</button>`).join('')
-          : '<div class="tt-status">운행 시각이 없습니다.</div>'}
+          : '<div class="tt-status">수집 시간대가 없어 표시할 시간이 없습니다.</div>'}
       </div>
       <div class="tt-grid">
         ${columns.map((col) => `
           <div class="tt-col ${col.isToday ? 'today' : ''}">
             <div class="tt-col-h ${col.isToday ? 'today' : ''}"><b>${escapeHtml(col.tag)}</b><i>${escapeHtml(col.label)}</i></div>
-            ${Array.from({ length: rowCount }, (_, i) => {
-              const t = col.times[i];
-              if (!t) return `<div class="tt-time">&nbsp;</div>`;
-              const on = t.hhmm === state.highlighted ? 'on' : '';
-              const pred = t.predicted && !col.observed ? 'predicted' : '';
-              const mak = t.last ? '<span class="mak">막</span>' : '';
-              return `<div class="tt-time ${on} ${pred}" data-hhmm="${escapeHtml(t.hhmm)}">${escapeHtml(t.hhmm)}${mak}</div>`;
-            }).join('')}
+            ${col.times.length
+              ? Array.from({ length: rowCount }, (_, i) => {
+                const t = col.times[i];
+                if (!t) return `<div class="tt-time">&nbsp;</div>`;
+                const on = t.hhmm === state.highlighted ? 'on' : '';
+                const pred = t.predicted && !col.observed ? 'predicted' : '';
+                const mak = t.last ? '<span class="mak">막</span>' : '';
+                const seats = seatLabel(t);
+                const seatHtml = seats ? `<span class="tt-seats">${escapeHtml(seats)}</span>` : '';
+                return `<div class="tt-time ${on} ${pred}" data-hhmm="${escapeHtml(t.hhmm)}"><span class="tt-hm">${escapeHtml(t.hhmm)}${mak}</span>${seatHtml}</div>`;
+              }).join('')
+              : `<div class="tt-time empty">기록 없음</div>${Array.from({ length: rowCount - 1 }, () => '<div class="tt-time">&nbsp;</div>').join('')}`}
           </div>
         `).join('')}
       </div>
-      <p class="tt-note">${escapeHtml(p?.note || '')}${day.error ? ` ${escapeHtml(day.error)}` : ''}</p>
+      <p class="tt-note">${noteHtml}</p>
     `;
 
     root.classList.add('open');
@@ -675,6 +779,7 @@
     state.open = true;
     state.stationId = String(opts.stationId || '');
     state.stationName = opts.stationName || '정류장';
+    state.role = opts.role === 'home' || opts.role === 'work' ? opts.role : '';
     state.routeId = opts.routeId ? String(opts.routeId) : '';
     state.preferRouteIds = Array.isArray(opts.preferRouteIds)
       ? opts.preferRouteIds.map(String)
@@ -691,10 +796,12 @@
     open({
       stationId: btn.getAttribute('data-station-id'),
       stationName: btn.getAttribute('data-station-name'),
+      role: btn.getAttribute('data-station-role'),
       routeId: btn.getAttribute('data-route-id'),
       preferRouteIds: btn.getAttribute('data-prefer-route-ids'),
     }).catch(console.warn);
   });
 
-  window.PastTimetable = { open, close, recordArrivals };
+  // 테스트에서 실제 배포 코드의 규칙을 그대로 확인할 수 있도록 같이 내보낸다.
+  window.PastTimetable = { open, close, recordArrivals, collectionWindow, seatLabel };
 })();

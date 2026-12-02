@@ -14,10 +14,18 @@
 // - 05:00~06:59 KST: role 'home' 정류장만 조회·관측
 // - 16:00~17:59 KST: role 'work' 정류장만 조회·관측
 // - 그 외 시각: 크론 지연·수동 호출 등으로 왔더라도 정류장 조회 없이 바로 skipped 로 끝낸다.
-import { fetchStationArrivalsServer } from './_lib/gyeonggi.js';
+//
+// 좌석수 (2026-12-02 추가)
+// - 도착 전 잔여 좌석: 도착예정 API 의 remainSeatCnt 를 그대로 받아 history.seatDetails 에 남긴다(추가 호출 없음).
+// - 출발 후 잔여 좌석: 도착예정 API 로는 알 수 없어, 회사 정류장(role 'work')에서 그 차량이 정류장 순번 이상으로
+//   간 것을 버스위치정보 API 로 확인해 잔여 좌석을 읽는다(lib/depart-seats.mjs).
+//   차량이 회사 정류장을 지나는 몇 분에만 노선당 1회씩 불린다(위치 60초 캐시, 정류소 순번 6시간 캐시).
+import { fetchStationArrivalsServer, fetchStationSeqOnRoute, fetchBusLocationsServer } from './_lib/gyeonggi.js';
 import { getState, saveState, storeReady } from './_lib/store.js';
 import { collectionRoleAt, kstHour } from '../lib/collection-window.mjs';
 import { observeArrivals } from '../lib/observe-arrivals.mjs';
+import { pickDepartCandidates, departSeatForBus } from '../lib/depart-seats.mjs';
+import { recordSeatDetail } from '../lib/arrival-history.mjs';
 
 function authorized(req) {
   const secret = (process.env.CRON_SECRET || '').trim();
@@ -29,6 +37,57 @@ function authorized(req) {
   if (req.query?.secret === secret) return true;
   if (req.headers['x-vercel-cron'] === '1') return true;
   return false;
+}
+
+/**
+ * 회사 정류장을 떠나는 버스의 잔여 좌석(출발 좌석)을 버스위치정보 API 로 확인해 history 에 붙인다.
+ * 도착예정 API 로는 정류장을 떠난 뒤의 좌석을 알 수 없어서, 차량이 회사 정류장 순번 이상으로 간 것을 보고 읽는다.
+ * @returns {Promise<{candidates: number, recorded: number, changed: boolean}>}
+ */
+async function collectDepartSeats({ station, approach, history, now }) {
+  const stationId = String(station.stationId);
+  const candidates = pickDepartCandidates({ approach, stationId, now });
+  if (!candidates.length) return { candidates: 0, recorded: 0, changed: false };
+
+  const byRoute = new Map();
+  for (const c of candidates) {
+    if (!c.routeId) continue;
+    if (!byRoute.has(c.routeId)) byRoute.set(c.routeId, []);
+    byRoute.get(c.routeId).push(c);
+  }
+
+  let recorded = 0;
+  let changed = false;
+  for (const [routeId, list] of byRoute) {
+    const staOrder = await fetchStationSeqOnRoute(routeId, stationId);
+    if (staOrder == null) continue; // 이 노선이 정류장을 지나지 않거나 순번을 못 받음
+    const { buses, error, rateLimited } = await fetchBusLocationsServer(routeId);
+    if (error) {
+      if (rateLimited) break;
+      continue;
+    }
+    for (const c of list) {
+      const hit = departSeatForBus(buses, c.plate, staOrder);
+      if (!hit.found || !hit.passed || hit.seats == null) continue;
+      const res = recordSeatDetail(history, {
+        stationId,
+        routeId,
+        atMs: c.atMs,
+        arrive: c.arriveSeats,
+        depart: hit.seats,
+        plate: c.plate,
+        now,
+      });
+      if (res.updated) {
+        recorded += 1;
+        changed = true;
+      }
+      approach[c.key].departSeats = hit.seats;
+      approach[c.key].departAt = now;
+    }
+  }
+
+  return { candidates: candidates.length, recorded, changed };
 }
 
 export default async function handler(req, res) {
@@ -112,7 +171,29 @@ export default async function handler(req, res) {
       if (outcome.changed) changed = true;
       if (outcome.justLocked || outcome.added) bypassMinInterval = true;
       recorded += outcome.recorded;
-      results.push({ stationId: st.stationId, arrivals: arrivals.length, recorded: outcome.recorded });
+      const stationResult = { stationId: st.stationId, arrivals: arrivals.length, recorded: outcome.recorded };
+
+      // 회사 정류장은 버스가 떠난 뒤의 잔여 좌석(출발 좌석)도 이어서 확인한다.
+      if (st.role === 'work') {
+        try {
+          const dep = await collectDepartSeats({
+            station,
+            approach,
+            history,
+            now: Date.now(),
+          });
+          stationResult.depart = dep;
+          recorded += dep.recorded;
+          if (dep.changed) {
+            changed = true;
+            bypassMinInterval = true;
+          }
+        } catch (err) {
+          stationResult.departError = String(err?.message || err);
+        }
+      }
+
+      results.push(stationResult);
     }
 
     state.approach = approach;

@@ -26,6 +26,7 @@ export default async function handler(req, res) {
       routeName: entry?.routeName || null,
       stationName: entry?.stationName || null,
       arrivals: entry?.arrivals || [],
+      seatDetails: entry?.seatDetails || {},
       count: entry?.arrivals?.length || 0,
     });
   } catch (err) {
