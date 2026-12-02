@@ -42,7 +42,7 @@ function authorized(req) {
 /**
  * 회사 정류장을 떠나는 버스의 잔여 좌석(출발 좌석)을 버스위치정보 API 로 확인해 history 에 붙인다.
  * 도착예정 API 로는 정류장을 떠난 뒤의 좌석을 알 수 없어서, 차량이 회사 정류장 순번 이상으로 간 것을 보고 읽는다.
- * @returns {Promise<{candidates: number, recorded: number, changed: boolean}>}
+ * @returns {Promise<{candidates: number, recorded: number, changed: boolean, routes: Array}>}
  */
 async function collectDepartSeats({ station, approach, history, now }) {
   const stationId = String(station.stationId);
@@ -58,14 +58,21 @@ async function collectDepartSeats({ station, approach, history, now }) {
 
   let recorded = 0;
   let changed = false;
+  const routes = [];
   for (const [routeId, list] of byRoute) {
     const staOrder = await fetchStationSeqOnRoute(routeId, stationId);
-    if (staOrder == null) continue; // 이 노선이 정류장을 지나지 않거나 순번을 못 받음
+    if (staOrder == null) {
+      // 이 노선이 정류장을 지나지 않거나 순번을 못 받음(Action 로그에서 원인을 볼 수 있게 남긴다).
+      routes.push({ routeId, staOrder: null });
+      continue;
+    }
     const { buses, error, rateLimited } = await fetchBusLocationsServer(routeId);
     if (error) {
+      routes.push({ routeId, staOrder, error });
       if (rateLimited) break;
       continue;
     }
+    let hitCount = 0;
     for (const c of list) {
       const hit = departSeatForBus(buses, c.plate, staOrder);
       if (!hit.found || !hit.passed || hit.seats == null) continue;
@@ -81,13 +88,15 @@ async function collectDepartSeats({ station, approach, history, now }) {
       if (res.updated) {
         recorded += 1;
         changed = true;
+        hitCount += 1;
       }
       approach[c.key].departSeats = hit.seats;
       approach[c.key].departAt = now;
     }
+    routes.push({ routeId, staOrder, buses: buses.length, hit: hitCount });
   }
 
-  return { candidates: candidates.length, recorded, changed };
+  return { candidates: candidates.length, recorded, changed, routes };
 }
 
 export default async function handler(req, res) {
