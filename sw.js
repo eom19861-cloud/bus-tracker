@@ -12,14 +12,9 @@ self.addEventListener('install', () => {
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    (async () => {
-      // 이전 버전이 남긴 캐시가 있으면 모두 지운다(캐시된 낡은 화면 방지).
-      const keys = await caches.keys();
-      await Promise.all(keys.map((key) => caches.delete(key)));
-      await self.clients.claim();
-    })()
-  );
+  // 이 워커는 Cache API를 쓰지 않으므로 지울 캐시도 없다.
+  // (지도 라이브러리가 쓰는 캐시 등 다른 캐시는 건드리지 않는다.)
+  event.waitUntil(self.clients.claim());
 });
 
 self.addEventListener('fetch', (event) => {
