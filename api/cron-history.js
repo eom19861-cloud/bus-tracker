@@ -186,7 +186,7 @@ export default async function handler(req, res) {
       if (st.role === 'work') {
         try {
           const dep = await collectDepartSeats({
-            station,
+            station: st,
             approach,
             history,
             now: Date.now(),
