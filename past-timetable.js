@@ -149,10 +149,24 @@
     return { ...win, hours };
   }
 
+  // 좌석 표시용 숫자. 값이 없으면 null 로 두어야 Number(null) === 0 이 "0석"으로 보이지 않는다.
+  function seatNumber(value) {
+    if (value == null || value === '') return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function seatFields(item) {
+    return {
+      arrive: seatNumber(item?.arriveSeats ?? item?.seats),
+      depart: seatNumber(item?.departSeats),
+    };
+  }
+
   // 시간 셀의 좌석 표시: 도착→출발, 도착만, 출발만.
   function seatLabel(t) {
-    const arrive = t && t.arrive != null && Number.isFinite(Number(t.arrive)) ? Number(t.arrive) : null;
-    const depart = t && t.depart != null && Number.isFinite(Number(t.depart)) ? Number(t.depart) : null;
+    const arrive = seatNumber(t?.arrive);
+    const depart = seatNumber(t?.depart);
     if (arrive != null && depart != null) return `${arrive}→${depart}석`;
     if (arrive != null) return `${arrive}석`;
     if (depart != null) return `${depart}석`;
@@ -244,10 +258,7 @@
       .map((item) => {
         const p = kstParts(new Date(item.t));
         const hhmm = `${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`;
-        const arrive = Number.isFinite(Number(item.arriveSeats ?? item.seats))
-          ? Number(item.arriveSeats ?? item.seats)
-          : null;
-        const depart = Number.isFinite(Number(item.departSeats)) ? Number(item.departSeats) : null;
+        const { arrive, depart } = seatFields(item);
         return { hhmm, min: p.hour * 60 + p.minute, last: false, predicted: false, arrive, depart };
       })
       .sort((a, b) => a.min - b.min);
@@ -803,5 +814,5 @@
   });
 
   // 테스트에서 실제 배포 코드의 규칙을 그대로 확인할 수 있도록 같이 내보낸다.
-  window.PastTimetable = { open, close, recordArrivals, collectionWindow, seatLabel };
+  window.PastTimetable = { open, close, recordArrivals, collectionWindow, seatLabel, seatFields };
 })();
