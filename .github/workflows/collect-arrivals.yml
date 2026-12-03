@@ -3,17 +3,18 @@ name: Collect arrival history
 on:
   schedule:
     # GitHub Actions 의 cron 은 UTC 기준이다. 한국 시간(KST = UTC+9)으로 옮기면:
-    # - 평일 05:00 KST 시작 (UTC 일~목 20:00) → 120분 수집, 07:00 KST 종료  [집 정류장]
-    # - 평일 16:00 KST 시작 (UTC 월~금 07:00) → 120분 수집, 18:00 KST 종료  [회사 정류장]
-    # 어느 정류장을 관측할지는 api/cron-history.js 가 현재 KST 시각으로 고른다(집 05~07시, 회사 16~18시).
-    - cron: "0 20 * * 0-4"
+    # - 아침 05:30 KST 시작 (UTC 일~목 20:30) → 90분 수집, 07:00 KST 종료   [집 정류장]
+    # - 저녁 16:00 KST 시작 (UTC 월~금 07:00) → 180분 수집, 19:00 KST 종료  [회사 정류장]
+    # 예약 실행은 위 cron 문자열로 아침/저녁을 구분해 수집 시간(90/180분)을 고른다(아래 WINDOW_MINUTES).
+    # 어느 정류장을 관측할지는 api/cron-history.js 가 현재 KST 시각으로 고른다(집 05:30~07:00, 회사 16:00~19:00).
+    - cron: "30 20 * * 0-4"
     - cron: "0 7 * * 1-5"
   workflow_dispatch:
     inputs:
       minutes:
-        description: "수집 시간(분). 비워 두면 120분"
+        description: "수집 시간(분). 비워 두면 180분"
         required: false
-        default: "120"
+        default: "180"
 
 concurrency:
   group: collect-arrivals
@@ -22,25 +23,33 @@ concurrency:
 jobs:
   collect:
     runs-on: ubuntu-latest
-    # 가장 긴 창(120분)에 준비·종료 시간을 더해도 남도록 여유를 둔다.
-    timeout-minutes: 135
+    # 가장 긴 창(180분)에 준비·종료 시간을 더해도 남도록 여유를 둔다.
+    timeout-minutes: 195
     steps:
       - name: Poll favorites every 90 seconds
         env:
           APP_URL: ${{ secrets.APP_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
           BYPASS: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
-          # 수동 실행은 입력값, 예약 실행은 모두 120분 창을 쓴다.
-          WINDOW_MINUTES: ${{ (github.event_name == 'workflow_dispatch' && inputs.minutes) || '120' }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          DISPATCH_MINUTES: ${{ inputs.minutes }}
         run: |
           if [ -z "$APP_URL" ] || [ -z "$CRON_SECRET" ]; then
             echo "APP_URL / CRON_SECRET secrets required"
             exit 1
           fi
+          # 수집 시간(분): 수동 실행은 입력값(기본 180), 예약 실행은 아침 90분·저녁 180분.
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            WINDOW_MINUTES="${DISPATCH_MINUTES:-180}"
+          elif [ "$EVENT_SCHEDULE" = "30 20 * * 0-4" ]; then
+            WINDOW_MINUTES=90
+          else
+            WINDOW_MINUTES=180
+          fi
+          case "$WINDOW_MINUTES" in (*[!0-9]*|'') WINDOW_MINUTES=180 ;; esac
           POLL_SECONDS=90
-          WINDOW_MINUTES="${WINDOW_MINUTES:-120}"
-          case "$WINDOW_MINUTES" in (*[!0-9]*|'') WINDOW_MINUTES=120 ;; esac
-          echo "collect for ${WINDOW_MINUTES}m every ${POLL_SECONDS}s"
+          echo "collect for ${WINDOW_MINUTES}m every ${POLL_SECONDS}s (event=${EVENT_NAME:-manual} schedule=${EVENT_SCHEDULE:-none})"
           ARGS=(-H "Authorization: Bearer ${CRON_SECRET}")
           if [ -n "$BYPASS" ]; then
             ARGS+=(-H "x-vercel-protection-bypass: ${BYPASS}")
