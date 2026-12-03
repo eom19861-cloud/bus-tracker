@@ -7,9 +7,10 @@
   // 수집 시간대 (lib/collection-window.mjs 와 같은 규칙).
   // 집 정류장은 평일 아침에만, 회사 정류장은 평일 저녁에만 도착을 수집한다.
   // 수집하지 않는 시간대를 시간 버튼으로 보여 주면 "그 시간에 버스가 안 왔다"로 오해하기 쉬워서 감춘다.
+  // 집은 05:30 부터라 5시 버튼은 05:30~05:59 기록만 담는다.
   const COLLECTION_ROLES = {
-    home: { startHour: 5, endHour: 7, label: '평일 출근 05:00~07:00' },
-    work: { startHour: 16, endHour: 18, label: '평일 퇴근 16:00~18:00 · 잔여 좌석(도착→출발)' },
+    home: { startHour: 5, endHour: 7, label: '평일 출근 05:30~07:00' },
+    work: { startHour: 16, endHour: 19, label: '평일 퇴근 16:00~19:00 · 잔여 좌석(도착→출발)' },
   };
   const STATION_ROLE_BY_ID = {
     '233001450': 'home', // 솔빛마을.화성동탄중앙도서관
