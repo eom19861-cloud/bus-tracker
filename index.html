@@ -745,6 +745,12 @@
     ];
     const ROUTE_COLORS = ['#e53935', '#1e88e5', '#43a047', '#fb8c00', '#8e24aa', '#00897b', '#f4511e', '#3949ab'];
     const REFRESH_MS = 30000;
+    const BUS_ANIM_MAX_DIST = 6000;      // 경로 기준 이 이상 이동하면 즉시 스냅 (m)
+    const BUS_ANIM_MAX_RATIO = 4;        // 직선거리 대비 경로 거리 비율 상한
+    const BUS_ANIM_RATIO_SLACK = 600;    // 비율 상한에 더하는 여유 (m)
+    const BUS_ANIM_MAX_OFF_PATH = 250;   // 버스가 노선 경로에서 이 이상 벗어나면 경로 보간 안 함 (m)
+    const BUS_ANIM_MIN_DIST = 0.5;       // 이보다 짧은 이동은 보간 없이 즉시 배치 (m)
+    const BUS_ANIM_BEARING_WINDOW = 16;  // 진행 방향 계산 시 앞뒤로 보는 거리 (m)
 
     let ROUTES = loadSavedRoutes();
 
@@ -1436,17 +1442,26 @@
         showStations: document.getElementById('showStations')?.checked ?? true,
         stations: [],
         path: [],
+        pathMetrics: null,
+        stationAnchors: null,
         buses: [],
         prevPos: {},
+        animRaf: null,
       };
     }
 
     function removeRouteLayers(routeId) {
+      const s = state[routeId];
+      if (s?.animRaf) {
+        cancelAnimationFrame(s.animRaf);
+        s.animRaf = null;
+      }
       if (!map) {
         delete state[routeId];
         return;
       }
       [
+        `bus-badge-${routeId}`,
         `buses-${routeId}`,
         `station-labels-${routeId}`,
         `stations-${routeId}`,
@@ -1783,6 +1798,149 @@
       return bearingFromPath(s.path?.length ? s.path : s.stations, bus.lng, bus.lat);
     }
 
+    function buildPathMetrics(path) {
+      if (!path || path.length < 2) return null;
+      const cum = [0];
+      let total = 0;
+      for (let i = 1; i < path.length; i++) {
+        total += distMeters(path[i - 1].lng, path[i - 1].lat, path[i].lng, path[i].lat);
+        cum[i] = total;
+      }
+      return total > 1 ? { path, cum, total } : null;
+    }
+
+    // 정류장 seq 순서대로 경로 위 위치를 단조 증가로 잡아 왕복 노선의 반대 방향 구간에 잘못 투영되지 않게 한다.
+    function buildStationAnchors(metrics, stations) {
+      if (!metrics || !stations?.length) return null;
+      const ordered = stations
+        .filter(st => st && st.seq != null && Number.isFinite(st.lng) && Number.isFinite(st.lat))
+        .sort((a, b) => Number(a.seq) - Number(b.seq));
+      if (!ordered.length) return null;
+      const idx = {};
+      const along = {};
+      const keys = [];
+      let from = 0;
+      ordered.forEach(st => {
+        let bestI = from;
+        let bestD = Infinity;
+        for (let i = from; i < metrics.path.length; i++) {
+          const d = distMeters(st.lng, st.lat, metrics.path[i].lng, metrics.path[i].lat);
+          if (d < bestD) { bestD = d; bestI = i; }
+        }
+        const key = String(st.seq);
+        idx[key] = bestI;
+        along[key] = metrics.cum[bestI];
+        keys.push(key);
+        from = bestI;
+      });
+      return { idx, along, keys };
+    }
+
+    function stationRange(anchors, stationSeq) {
+      if (!anchors || stationSeq == null) return null;
+      const key = String(stationSeq);
+      if (anchors.idx[key] == null) return null;
+      const pos = anchors.keys.indexOf(key);
+      const prevKey = pos > 0 ? anchors.keys[pos - 1] : key;
+      const nextKey = pos >= 0 && pos < anchors.keys.length - 1 ? anchors.keys[pos + 1] : key;
+      return [
+        Math.max(0, Math.min(anchors.idx[prevKey], anchors.idx[key]) - 2),
+        Math.max(anchors.idx[key], anchors.idx[nextKey]) + 1,
+      ];
+    }
+
+    function projectOnPath(metrics, lng, lat, range) {
+      const { path, cum } = metrics;
+      let lo = 0;
+      let hi = path.length - 2;
+      if (range) {
+        lo = Math.max(0, Math.min(hi, range[0]));
+        hi = Math.max(lo, Math.min(hi, range[1]));
+      }
+      let best = null;
+      for (let i = lo; i <= hi; i++) {
+        const hit = closestPointOnSegment(path[i], path[i + 1], lng, lat);
+        if (best && hit.dist >= best.dist) continue;
+        const segLen = cum[i + 1] - cum[i];
+        const fromStart = distMeters(path[i].lng, path[i].lat, hit.lng, hit.lat);
+        const t = segLen > 0 ? Math.max(0, Math.min(1, fromStart / segLen)) : 0;
+        best = { lng: hit.lng, lat: hit.lat, dist: hit.dist, seg: i, along: cum[i] + segLen * t };
+      }
+      return best;
+    }
+
+    function locateOnPath(metrics, along) {
+      const { cum } = metrics;
+      const d = Math.max(0, Math.min(metrics.total, along));
+      let lo = 0;
+      let hi = cum.length - 1;
+      while (lo + 1 < hi) {
+        const mid = (lo + hi) >> 1;
+        if (cum[mid] <= d) lo = mid;
+        else hi = mid;
+      }
+      return lo;
+    }
+
+    function pointAtDistance(metrics, along) {
+      const { path, cum, total } = metrics;
+      const d = Math.max(0, Math.min(total, along));
+      const i = locateOnPath(metrics, d);
+      const a = path[i];
+      const b = path[i + 1] || path[i];
+      const len = cum[i + 1] - cum[i];
+      const u = len > 0 ? (d - cum[i]) / len : 0;
+      return {
+        lng: a.lng + (b.lng - a.lng) * u,
+        lat: a.lat + (b.lat - a.lat) * u,
+      };
+    }
+
+    // 경로 위 진행 방향(도) — 앞뒤 window m를 함께 봐서 꺾이는 구간에서도 방향이 부드럽게 돈다.
+    function bearingAtDistance(metrics, along, window = BUS_ANIM_BEARING_WINDOW) {
+      const p0 = pointAtDistance(metrics, along - window);
+      const p1 = pointAtDistance(metrics, along + window);
+      if (distMeters(p0.lng, p0.lat, p1.lng, p1.lat) >= 0.5) {
+        return bearingBetween(p0.lng, p0.lat, p1.lng, p1.lat);
+      }
+      const i = locateOnPath(metrics, along);
+      const a = metrics.path[i];
+      const b = metrics.path[i + 1] || metrics.path[i];
+      return bearingBetween(a.lng, a.lat, b.lng, b.lat);
+    }
+
+    function locateBusTarget(metrics, anchors, bus) {
+      if (!metrics) return null;
+      const hit = projectOnPath(metrics, bus.lng, bus.lat, stationRange(anchors, bus.stationSeq));
+      if (!hit || hit.dist > BUS_ANIM_MAX_OFF_PATH) return null;
+      return {
+        lng: hit.lng,
+        lat: hit.lat,
+        along: hit.along,
+        bearing: bearingAtDistance(metrics, hit.along),
+      };
+    }
+
+    function easeInOutCubic(t) {
+      return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+    }
+
+    function hexToRgb(hex) {
+      let h = String(hex || '').replace('#', '');
+      if (h.length === 3) h = h.split('').map(c => c + c).join('');
+      const n = parseInt(h, 16);
+      if (!Number.isFinite(n)) return [229, 57, 53];
+      return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    }
+
+    function shadeHex(hex, amount) {
+      const rgb = hexToRgb(hex);
+      const target = amount < 0 ? 0 : 255;
+      const a = Math.min(1, Math.abs(amount));
+      const out = rgb.map(v => Math.round(v * (1 - a) + target * a));
+      return `rgb(${out[0]}, ${out[1]}, ${out[2]})`;
+    }
+
     // 정류장 좌표는 도로 중심과 어긋날 수 있어, 공식 노선 path 위로 투영
     function closestPointOnSegment(a, b, lng, lat) {
       const lat0 = (a.lat + b.lat) / 2;
@@ -1956,38 +2114,138 @@
       };
     }
 
-    function ensureBusIcon() {
-      if (!map || map.hasImage('bus-box')) return;
-      const size = 64;
+    // 네이버 지도처럼 위에서 내려다본 입체(탑뷰) 버스 아이콘 — 노선 색은 rt.color, 앞쪽은 위(-y)이고 bearing만큼 회전한다.
+    function ensureBusIcons(rt) {
+      const imgId = `bus-3d-${rt.routeId}`;
+      if (!map || map.hasImage(imgId)) return imgId;
+      const logical = 48;
+      const pixelRatio = 2;
+      const size = logical * pixelRatio;
       const canvas = document.createElement('canvas');
       canvas.width = size;
       canvas.height = size;
       const ctx = canvas.getContext('2d');
       ctx.clearRect(0, 0, size, size);
-      ctx.translate(size / 2, size / 2);
+      ctx.scale(pixelRatio, pixelRatio);
 
-      // 노란 직사각형 (앞쪽=위/-y)
-      ctx.fillStyle = '#ffe566';
-      ctx.strokeStyle = '#111';
-      ctx.lineWidth = 3;
-      roundRectPath(ctx, -12, -22, 24, 40, 5);
+      const color = rt.color || '#e53935';
+      const bx = 15, by = 7, bw = 18, bh = 34, br = 5.5;
+
+      // 부드러운 그림자 (회전해도 방향이 바뀌지 않도록 가운데 기준)
+      ctx.save();
+      ctx.shadowColor = 'rgba(0,0,0,0.5)';
+      ctx.shadowBlur = 4;
+      ctx.fillStyle = '#000';
+      roundRectPath(ctx, bx, by, bw, bh, br);
       ctx.fill();
+      ctx.restore();
+
+      // 사이드 미러
+      ctx.fillStyle = shadeHex(color, -0.3);
+      roundRectPath(ctx, 12, 10.5, 3.4, 2.6, 1.2);
+      ctx.fill();
+      roundRectPath(ctx, 32.6, 10.5, 3.4, 2.6, 1.2);
+      ctx.fill();
+
+      // 차체 — 가로 원통 그라데이션으로 입체감
+      const grad = ctx.createLinearGradient(bx, 0, bx + bw, 0);
+      grad.addColorStop(0, shadeHex(color, -0.42));
+      grad.addColorStop(0.28, shadeHex(color, 0.2));
+      grad.addColorStop(0.62, color);
+      grad.addColorStop(1, shadeHex(color, -0.46));
+      ctx.fillStyle = grad;
+      roundRectPath(ctx, bx, by, bw, bh, br);
+      ctx.fill();
+
+      // 어두운 테두리 + 밝은 테두리 (라이트·다크 지도 모두에서 또렷하게)
+      ctx.lineWidth = 2.6;
+      ctx.strokeStyle = 'rgba(0,0,0,0.35)';
+      roundRectPath(ctx, bx, by, bw, bh, br);
+      ctx.stroke();
+      ctx.lineWidth = 1.3;
+      ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+      roundRectPath(ctx, bx, by, bw, bh, br);
       ctx.stroke();
 
-      // 검정 앞면
-      ctx.fillStyle = '#111';
-      ctx.fillRect(-12, -22, 24, 9);
+      // 지붕 패널 + 냉방 장치 + 하이라이트
+      ctx.fillStyle = 'rgba(255,255,255,0.2)';
+      roundRectPath(ctx, 17.3, 16.2, 13.4, 19.5, 3);
+      ctx.fill();
+      ctx.lineWidth = 0.8;
+      ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+      roundRectPath(ctx, 17.3, 16.2, 13.4, 19.5, 3);
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(0,0,0,0.22)';
+      roundRectPath(ctx, 20.6, 20.5, 7, 6.4, 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.35)';
+      roundRectPath(ctx, 21.4, 21.3, 5.4, 1.4, 0.7);
+      ctx.fill();
+      roundRectPath(ctx, 18.2, 17.2, 1.2, 17.5, 0.6);
+      ctx.fill();
 
-      // 흰 화살 (진행 방향)
-      ctx.fillStyle = '#fff';
+      // 앞유리(앞쪽=위) + 반사
+      const glass = ctx.createLinearGradient(0, 9.3, 0, 15.9);
+      glass.addColorStop(0, '#2b3f55');
+      glass.addColorStop(1, '#0c151f');
+      ctx.fillStyle = glass;
+      roundRectPath(ctx, 17.6, 9.3, 12.8, 6.6, 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.35)';
       ctx.beginPath();
-      ctx.moveTo(0, -19);
-      ctx.lineTo(7, -10);
-      ctx.lineTo(-7, -10);
+      ctx.moveTo(18.8, 14.6);
+      ctx.lineTo(22.2, 10.2);
+      ctx.lineTo(24.2, 10.2);
+      ctx.lineTo(20.8, 14.6);
       ctx.closePath();
       ctx.fill();
 
-      map.addImage('bus-box', ctx.getImageData(0, 0, size, size), { pixelRatio: 2 });
+      // 뒷유리 + 전조등
+      ctx.fillStyle = '#111c28';
+      roundRectPath(ctx, 18.4, 36.4, 11.2, 3.4, 1.5);
+      ctx.fill();
+      ctx.fillStyle = '#fff5c2';
+      ctx.beginPath();
+      ctx.arc(17.3, 8.2, 1.15, 0, Math.PI * 2);
+      ctx.arc(30.7, 8.2, 1.15, 0, Math.PI * 2);
+      ctx.fill();
+
+      map.addImage(imgId, ctx.getImageData(0, 0, size, size), { pixelRatio });
+      return imgId;
+    }
+
+    // 노선 번호 뱃지 배경 (Mapbox icon-text-fit 이 글자 상자에 맞춰 늘려 쓴다 — stretch 영역 필요)
+    function ensureBusBadgeImage(rt) {
+      const imgId = `bus-badge-img-${rt.routeId}`;
+      if (!map || map.hasImage(imgId)) return imgId;
+      const w = 48;
+      const h = 24;
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.scale(2, 2);
+      const color = rt.color || '#e53935';
+      // 논리 24x12 상자 안에 꽉 찬 알약 모양 (가장자리만 둥글고 가운데는 늘어난다)
+      const rx = 1.25, ry = 1, rw = 21.5, rh = 10, rr = 5;
+      ctx.fillStyle = color;
+      roundRectPath(ctx, rx, ry, rw, rh, rr);
+      ctx.fill();
+      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = 'rgba(0,0,0,0.4)';
+      roundRectPath(ctx, rx, ry, rw, rh, rr);
+      ctx.stroke();
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+      roundRectPath(ctx, rx, ry, rw, rh, rr);
+      ctx.stroke();
+      map.addImage(imgId, ctx.getImageData(0, 0, w, h), {
+        pixelRatio: 2,
+        content: [2, 2, 46, 22],
+        stretchX: [[10, 38]],
+        stretchY: [[8, 16]],
+      });
+      return imgId;
     }
 
     function roundRectPath(ctx, x, y, w, h, r) {
@@ -2012,6 +2270,9 @@
             plateNo: b.plateNo,
             stationName: b.stationName || '',
             bearing: b.bearing ?? 0,
+            routeName: b.routeName || rt.name,
+            seatText: b.seatText || '',
+            badge: b.badge || b.label || rt.name,
           },
           geometry: {
             type: 'Point',
@@ -2029,6 +2290,8 @@
       const lineSrc = `src-route-${rt.routeId}`;
       const busSrc = `src-bus-${rt.routeId}`;
       const stSrc = `src-station-${rt.routeId}`;
+      // 다른 노선의 정류장 라벨이 버스·번호 뱃지 위에 겹쳐 그려지지 않도록, 선·정류장은 버스 레이어 아래에 넣는다.
+      const firstBusLayerId = (map.getStyle().layers || []).find(l => l.id.startsWith('buses-'))?.id;
 
       if (!map.getSource(lineSrc)) {
         map.addSource(lineSrc, { type: 'geojson', data: emptyFc() });
@@ -2043,7 +2306,7 @@
             'line-opacity': 0.55,
             'line-blur': 0.35,
           },
-        });
+        }, firstBusLayerId);
       }
 
       if (!map.getSource(stSrc)) {
@@ -2059,7 +2322,7 @@
             'circle-stroke-color': rt.color,
             'circle-pitch-alignment': 'map',
           },
-        });
+        }, firstBusLayerId);
         map.addLayer({
           id: stLabelId,
           type: 'symbol',
@@ -2078,7 +2341,7 @@
             'text-halo-color': '#0b0f14',
             'text-halo-width': 1.2,
           },
-        });
+        }, firstBusLayerId);
 
         map.on('click', stId, (e) => {
           const f = e.features?.[0];
@@ -2096,43 +2359,60 @@
       }
 
       if (!map.getSource(busSrc)) {
-        ensureBusIcon();
+        const busIconId = ensureBusIcons(rt);
+        const badgeIconId = ensureBusBadgeImage(rt);
+        const badgeId = `bus-badge-${rt.routeId}`;
         map.addSource(busSrc, { type: 'geojson', data: emptyFc() });
         map.addLayer({
           id: busId,
           type: 'symbol',
           source: busSrc,
           layout: {
-            'icon-image': 'bus-box',
+            'icon-image': busIconId,
             'icon-size': [
               'interpolate', ['linear'], ['zoom'],
-              10, 0.55,
-              13, 0.85,
-              16, 1.15,
+              10, 0.45,
+              13, 0.62,
+              16, 0.82,
             ],
             'icon-rotate': ['get', 'bearing'],
             'icon-rotation-alignment': 'map',
             'icon-pitch-alignment': 'map',
             'icon-allow-overlap': true,
             'icon-ignore-placement': true,
-            'text-field': ['get', 'label'],
-            'text-size': 11,
-            'text-offset': [0, -2.2],
-            'text-anchor': 'bottom',
-            'text-font': ['DIN Pro Medium', 'Arial Unicode MS Regular'],
-            'text-allow-overlap': true,
-            'text-optional': true,
-            'text-rotation-alignment': 'viewport',
-            'text-pitch-alignment': 'viewport',
-          },
-          paint: {
-            'text-color': '#ffe566',
-            'text-halo-color': '#0b0f14',
-            'text-halo-width': 1.4,
           },
         });
 
-        map.on('click', busId, (e) => {
+        // 노선 번호 뱃지 — 지도 회전·차량 방향과 무관하게 화면 기준 정면으로 번호와 좌석 수를 보여준다.
+        map.addLayer({
+          id: badgeId,
+          type: 'symbol',
+          source: busSrc,
+          layout: {
+            'icon-image': badgeIconId,
+            'icon-text-fit': 'both',
+            'icon-text-fit-padding': [0.12, 0.42, 0.12, 0.42],
+            'icon-allow-overlap': true,
+            'icon-ignore-placement': true,
+            'icon-rotation-alignment': 'viewport',
+            'icon-pitch-alignment': 'viewport',
+            'text-field': ['get', 'badge'],
+            'text-size': 11.5,
+            'text-font': ['DIN Pro Medium', 'Arial Unicode MS Regular'],
+            'text-allow-overlap': true,
+            'text-ignore-placement': true,
+            'text-rotation-alignment': 'viewport',
+            'text-pitch-alignment': 'viewport',
+            'text-offset': [0, -2.2],
+          },
+          paint: {
+            'text-color': '#ffffff',
+            'text-halo-color': 'rgba(0,0,0,0.35)',
+            'text-halo-width': 0.6,
+          },
+        });
+
+        const openBusPopup = (e) => {
           const f = e.features?.[0];
           if (!f) return;
           const p = f.properties || {};
@@ -2140,9 +2420,12 @@
             .setLngLat(f.geometry.coordinates)
             .setHTML(`<strong>${p.label || ''}</strong><br/>${p.stationName || p.plateNo || ''}`)
             .addTo(map);
+        };
+        [busId, badgeId].forEach(id => {
+          map.on('click', id, openBusPopup);
+          map.on('mouseenter', id, () => { map.getCanvas().style.cursor = 'pointer'; });
+          map.on('mouseleave', id, () => { map.getCanvas().style.cursor = ''; });
         });
-        map.on('mouseenter', busId, () => { map.getCanvas().style.cursor = 'pointer'; });
-        map.on('mouseleave', busId, () => { map.getCanvas().style.cursor = ''; });
       }
     }
 
@@ -2153,6 +2436,7 @@
         `stations-${routeId}`,
         `station-labels-${routeId}`,
         `buses-${routeId}`,
+        `bus-badge-${routeId}`,
       ].forEach(id => {
         if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', vis);
       });
@@ -2198,8 +2482,14 @@
     async function loadRoute(rt, pathMode = 'official') {
       const r = await fetch(`/api/route?routeId=${rt.routeId}&pathMode=${encodeURIComponent(pathMode)}`);
       const data = await r.json();
-      state[rt.routeId].stations = data.stations || [];
-      state[rt.routeId].path = data.path || data.stations || [];
+      const s = state[rt.routeId];
+      s.stations = data.stations || [];
+      s.path = data.path || data.stations || [];
+      s.pathMetrics = buildPathMetrics(s.path);
+      s.stationAnchors = buildStationAnchors(s.pathMetrics, s.stations);
+      // 경로가 새로 로드되므로 이전 위치의 경로 좌표는 버린다(다음 갱신 때 보간 대신 즉시 배치).
+      if (s.animRaf) { cancelAnimationFrame(s.animRaf); s.animRaf = null; }
+      (s.buses || []).forEach(b => { b.along = null; });
     }
 
     async function reloadPaths() {
@@ -2215,7 +2505,9 @@
       const cntEl = document.getElementById(`cnt-${rt.routeId}`);
       if (cntEl) cntEl.textContent = `${data.count ?? 0}대`;
 
+      const s = state[rt.routeId];
       if (data.rateLimited || data.authError || data.error) {
+        if (s?.animRaf) { cancelAnimationFrame(s.animRaf); s.animRaf = null; }
         return {
           count: 0,
           apiError: data.error
@@ -2226,10 +2518,16 @@
         };
       }
 
-      const s = state[rt.routeId];
       const routePath = (s.path && s.path.length > 1) ? s.path : s.stations;
       const nextPrev = {};
-      s.buses = (data.buses || []).map(b => {
+      const oldByPlate = {};
+      (s.buses || []).forEach(b => { oldByPlate[b.plateNo] = b; });
+      if (s.animRaf) { cancelAnimationFrame(s.animRaf); s.animRaf = null; }
+
+      const metrics = s.pathMetrics;
+      const anchors = s.stationAnchors;
+      const animItems = [];
+      const nextBuses = (data.buses || []).map(b => {
         const progress = b.hasGps ? null : progressFromState(b.stateCd);
         let pos;
         if (b.hasGps) {
@@ -2239,23 +2537,109 @@
             || snapToRoutePath(routePath, b.lng, b.lat);
         }
 
+        const seatText = b.remainSeat >= 0 ? `${b.remainSeat}석` : '';
+        const fallbackBearing = pos.bearing != null
+          ? pos.bearing
+          : resolveBearing(rt, { plateNo: b.plateNo, lng: pos.lng, lat: pos.lat, stationSeq: b.stationSeq });
+        const target = locateBusTarget(metrics, anchors, {
+          lng: pos.lng, lat: pos.lat, stationSeq: b.stationSeq,
+        });
+
         const bus = {
           plateNo: b.plateNo,
-          lat: pos.lat,
-          lng: pos.lng,
+          lat: target ? target.lat : pos.lat,
+          lng: target ? target.lng : pos.lng,
           stationSeq: b.stationSeq,
           stationName: b.stationName || '',
           stateCd: b.stateCd,
-          label: b.remainSeat >= 0 ? `${rt.name} ${b.remainSeat}석` : rt.name,
-          bearing: pos.bearing != null
-            ? pos.bearing
-            : resolveBearing(rt, { plateNo: b.plateNo, lng: pos.lng, lat: pos.lat, stationSeq: b.stationSeq }),
+          label: seatText ? `${rt.name} ${seatText}` : rt.name,
+          badge: seatText ? `${rt.name} ${seatText}` : rt.name,
+          routeName: rt.name,
+          seatText,
+          bearing: target ? target.bearing : fallbackBearing,
+          along: target ? target.along : null,
         };
-        nextPrev[bus.plateNo] = { lng: bus.lng, lat: bus.lat, bearing: bus.bearing, stationSeq: bus.stationSeq };
+
+        // 이전 위치 → 새 위치 경로 보간 계획 (너무 먼 이동·역방향·초기 로드는 즉시 스냅)
+        const prev = oldByPlate[bus.plateNo];
+        if (prev && target && metrics && prev.along != null) {
+          const delta = target.along - prev.along;
+          const straight = distMeters(prev.lng, prev.lat, bus.lng, bus.lat);
+          const tooFar = delta > straight * BUS_ANIM_MAX_RATIO + BUS_ANIM_RATIO_SLACK;
+          if (delta >= BUS_ANIM_MIN_DIST && delta <= BUS_ANIM_MAX_DIST && !tooFar) {
+            bus.lng = prev.lng;
+            bus.lat = prev.lat;
+            bus.bearing = prev.bearing ?? bus.bearing;
+            bus.along = prev.along;
+            animItems.push({
+              plateNo: bus.plateNo,
+              fromAlong: prev.along,
+              delta,
+              duration: Math.max(700, Math.min(2200, 550 + straight * 1.2)),
+            });
+          }
+        }
+
+        nextPrev[bus.plateNo] = {
+          lng: target ? target.lng : pos.lng,
+          lat: target ? target.lat : pos.lat,
+          bearing: target ? target.bearing : fallbackBearing,
+          stationSeq: b.stationSeq,
+        };
         return bus;
       });
+
+      s.buses = nextBuses;
       s.prevPos = nextPrev;
+      if (animItems.length) startBusAnim(rt, animItems);
       return { count: data.count ?? 0 };
+    }
+
+    // 버스 위치를 노선 경로를 따라 rAF로 부드럽게 옮기고 진행 방향(bearing)도 함께 회전시킨다.
+    function startBusAnim(rt, items) {
+      const s = state[rt.routeId];
+      const metrics = s?.pathMetrics;
+      const src = map?.getSource(`src-bus-${rt.routeId}`);
+      if (!metrics || !src) return;
+      if (s.animRaf) cancelAnimationFrame(s.animRaf);
+      const byPlate = {};
+      s.buses.forEach(b => { byPlate[b.plateNo] = b; });
+      const start = performance.now();
+      let lastPush = 0;
+
+      const applyPositions = (final) => {
+        items.forEach(it => {
+          const b = byPlate[it.plateNo];
+          if (!b) return;
+          const along = final ? it.fromAlong + it.delta : it.along;
+          const p = pointAtDistance(metrics, along);
+          b.lng = p.lng;
+          b.lat = p.lat;
+          b.along = along;
+          b.bearing = bearingAtDistance(metrics, along);
+        });
+      };
+
+      const step = (now) => {
+        const elapsed = now - start;
+        let done = true;
+        items.forEach(it => {
+          const t = Math.min(elapsed / it.duration, 1);
+          if (t < 1) done = false;
+          it.along = it.fromAlong + it.delta * easeInOutCubic(t);
+        });
+        applyPositions(false);
+        if (now - lastPush >= 32 || done) {
+          lastPush = now;
+          src.setData(busGeoJSON(rt));
+        }
+        if (!done) {
+          s.animRaf = requestAnimationFrame(step);
+        } else {
+          s.animRaf = null;
+        }
+      };
+      s.animRaf = requestAnimationFrame(step);
     }
 
     let refreshing = false;
@@ -2378,7 +2762,6 @@
       });
 
       try { add3dBuildings(); } catch (e) { console.warn(e); }
-      ensureBusIcon();
       syncFavoriteMarkers();
       refreshFavoriteArrivals().catch(console.warn);
       loadWatchlistFromServer().catch(console.warn);

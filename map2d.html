@@ -264,20 +264,30 @@
     #hint a:hover { color: #fff; }
 
     .bus-marker {
-      width: 28px; height: 40px;
-      margin-left: -14px; margin-top: -20px;
+      position: absolute; inset: 0;
       transform-origin: 50% 50%;
-      filter: drop-shadow(0 1px 2px rgba(0,0,0,0.35));
-    }
-    .bus-marker svg { display: block; width: 100%; height: 100%; }
-    .bus-label {
-      position: absolute; left: 50%; top: -2px;
-      transform: translate(-50%, -100%);
-      background: #fff; border: 2px solid #333; border-radius: 6px;
-      font-size: 11px; font-weight: 700; padding: 1px 4px; white-space: nowrap;
-      box-shadow: 0 1px 4px rgba(0,0,0,0.3);
+      will-change: transform;
       pointer-events: none;
     }
+    .bus-marker svg { display: block; width: 100%; height: 100%; overflow: visible; }
+    .bus-badge {
+      position: absolute; left: 50%; top: -3px;
+      transform: translate(-50%, -100%);
+      display: inline-flex; align-items: baseline; gap: 3px;
+      padding: 1px 6px 2px;
+      border-radius: 999px;
+      background: var(--bus-color, #333);
+      border: 1.5px solid rgba(255, 255, 255, 0.95);
+      box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.28), 0 2px 6px rgba(0, 0, 0, 0.45);
+      color: #fff;
+      font-size: 11px; font-weight: 700; line-height: 1.25;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      pointer-events: none;
+    }
+    .bus-badge .bus-route { font-weight: 800; }
+    .bus-badge .bus-seats { font-size: 10px; font-weight: 600; }
+    .bus-badge .bus-seats:empty { display: none; }
 
     .leaflet-popup-content-wrapper {
       background: #121820;
@@ -697,6 +707,12 @@
     ];
     const ROUTE_COLORS = ['#e53935', '#1e88e5', '#43a047', '#fb8c00', '#8e24aa', '#00897b', '#f4511e', '#3949ab'];
     const REFRESH_MS = 30000;
+    const BUS_ANIM_MAX_DIST = 6000;      // 경로 기준 이 이상 이동하면 즉시 스냅 (m)
+    const BUS_ANIM_MAX_RATIO = 4;        // 직선거리 대비 경로 거리 비율 상한
+    const BUS_ANIM_RATIO_SLACK = 600;    // 비율 상한에 더하는 여유 (m)
+    const BUS_ANIM_MAX_OFF_PATH = 250;   // 버스가 노선 경로에서 이 이상 벗어나면 경로 보간 안 함 (m)
+    const BUS_ANIM_MIN_DIST = 0.5;       // 이보다 짧은 이동은 보간 없이 즉시 배치 (m)
+    const BUS_ANIM_BEARING_WINDOW = 16;  // 진행 방향 계산 시 앞뒤로 보는 거리 (m)
 
     let ROUTES = loadSavedRoutes();
 
@@ -1356,7 +1372,12 @@
         line: null,
         stations: [],
         path: [],
+        pathMetrics: null,
+        stationAnchors: null,
         prevPos: {},
+        busPos: {},
+        busSeats: {},
+        anims: {},
         stationMarkers: [],
       };
     }
@@ -1364,6 +1385,7 @@
     function clearRouteLayers(routeId) {
       const s = state[routeId];
       if (!s) return;
+      cancelRouteAnims(s);
       Object.values(s.markers).forEach(m => m.remove());
       if (s.line) s.line.remove();
       (s.stationMarkers || []).forEach(m => m.remove());
@@ -1384,7 +1406,17 @@
     function toggleRoute(rt, show) {
       const s = state[rt.routeId];
       if (!s) return;
-      Object.values(s.markers).forEach(m => show ? m.addTo(map) : m.remove());
+      Object.entries(s.markers).forEach(([plateNo, m]) => {
+        if (!show) { m.remove(); return; }
+        m.addTo(map);
+        // 숨겨진 동안 회전·좌석 수가 바뀌었을 수 있어 다시 표시할 때 최신 상태로 맞춘다.
+        const el = m.getElement();
+        const rot = el?.querySelector('.bus-marker');
+        const seats = el?.querySelector('.bus-seats');
+        const pos = s.busPos[plateNo];
+        if (rot && pos) rot.style.transform = `rotate(${pos.bearing}deg)`;
+        if (seats && s.busSeats[plateNo] != null) seats.textContent = s.busSeats[plateNo];
+      });
       if (s.line) show ? s.line.addTo(map) : s.line.remove();
       (s.stationMarkers || []).forEach(m => {
         if (show && showStationsEl.checked) m.addTo(map);
@@ -1586,6 +1618,11 @@
 
         s.stations = data.stations || [];
         s.path = data.path || data.stations || [];
+        s.pathMetrics = buildPathMetrics(s.path);
+        s.stationAnchors = buildStationAnchors(s.pathMetrics, s.stations);
+        cancelRouteAnims(s);
+        s.busPos = {};
+        s.busSeats = {};
         const pts = s.path;
         if (pts.length) {
           s.line = L.polyline(pts.map(p => [p.lat, p.lng]), {
@@ -1652,6 +1689,30 @@
       const dx = (lng2 - lng1) * 111320 * Math.cos(toRad((lat1 + lat2) / 2));
       return Math.hypot(dx, dy);
     }
+    // 정류장 좌표는 도로 중심과 어긋날 수 있어, 공식 노선 path 위로 투영
+    function closestPointOnSegment(a, b, lng, lat) {
+      const lat0 = (a.lat + b.lat) / 2;
+      const cos = Math.cos(toRad(lat0)) || 1e-6;
+      const ax = a.lng * 111320 * cos;
+      const ay = a.lat * 111320;
+      const bx = b.lng * 111320 * cos;
+      const by = b.lat * 111320;
+      const px = lng * 111320 * cos;
+      const py = lat * 111320;
+      const dx = bx - ax;
+      const dy = by - ay;
+      const len2 = dx * dx + dy * dy || 1;
+      let t = ((px - ax) * dx + (py - ay) * dy) / len2;
+      t = Math.max(0, Math.min(1, t));
+      const qx = ax + t * dx;
+      const qy = ay + t * dy;
+      return {
+        lng: qx / (111320 * cos),
+        lat: qy / 111320,
+        dist: Math.hypot(px - qx, py - qy),
+        bearing: bearingBetween(a.lng, a.lat, b.lng, b.lat),
+      };
+    }
     function bearingFromPath(path, lng, lat) {
       if (!path || path.length < 2) return 0;
       let best = 0, bestD = Infinity;
@@ -1680,33 +1741,254 @@
       return bearingFromPath(s.path?.length ? s.path : s.stations, bus.lng, bus.lat);
     }
 
-    function busIconHtml(color, label, bearing) {
-      return `
-        <div class="bus-marker" style="transform:rotate(${bearing}deg)">
-          <svg viewBox="0 0 28 40" xmlns="http://www.w3.org/2000/svg">
-            <path d="M8 10 L14 2 L20 10 Z" fill="${color}"/>
-            <rect x="6" y="10" width="16" height="26" rx="4" fill="${color}" stroke="#fff" stroke-width="2"/>
-            <circle cx="5" cy="16" r="2" fill="#fff"/>
-            <circle cx="23" cy="16" r="2" fill="#fff"/>
-            <circle cx="5" cy="30" r="2" fill="#fff"/>
-            <circle cx="23" cy="30" r="2" fill="#fff"/>
-          </svg>
-        </div>
-        <div class="bus-label" style="border-color:${color}">${label}</div>`;
+    function hexToRgb(hex) {
+      let h = String(hex || '').replace('#', '');
+      if (h.length === 3) h = h.split('').map(c => c + c).join('');
+      const n = parseInt(h, 16);
+      if (!Number.isFinite(n)) return [229, 57, 53];
+      return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    }
+    function shadeHex(hex, amount) {
+      const rgb = hexToRgb(hex);
+      const target = amount < 0 ? 0 : 255;
+      const a = Math.min(1, Math.abs(amount));
+      const out = rgb.map(v => Math.round(v * (1 - a) + target * a));
+      return `rgb(${out[0]}, ${out[1]}, ${out[2]})`;
     }
 
-    function animateMarker(marker, toLatLng) {
-      const from = marker.getLatLng();
-      const start = performance.now(), dur = 1000;
-      function step(now) {
-        const t = Math.min((now - start) / dur, 1);
-        marker.setLatLng([
-          from.lat + (toLatLng[0] - from.lat) * t,
-          from.lng + (toLatLng[1] - from.lng) * t,
-        ]);
-        if (t < 1) requestAnimationFrame(step);
+    // 네이버 지도처럼 위에서 내려다본 입체(탑뷰) 버스 아이콘 + 차체가 회전해도 뒤집히지 않는 노선 번호 뱃지
+    function busIconHtml(rt, seatText, bearing) {
+      const color = rt.color || '#e53935';
+      const gid = String(rt.routeId || rt.name).replace(/[^a-zA-Z0-9_-]/g, '');
+      const bodyId = `bus-body-${gid}`;
+      const glassId = `bus-glass-${gid}`;
+      const shadowId = `bus-shadow-${gid}`;
+      return `
+        <div class="bus-marker" style="transform:rotate(${bearing}deg)">
+          <svg viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <defs>
+              <linearGradient id="${bodyId}" x1="0" y1="0" x2="1" y2="0">
+                <stop offset="0" stop-color="${shadeHex(color, -0.42)}"/>
+                <stop offset="0.28" stop-color="${shadeHex(color, 0.2)}"/>
+                <stop offset="0.62" stop-color="${color}"/>
+                <stop offset="1" stop-color="${shadeHex(color, -0.46)}"/>
+              </linearGradient>
+              <linearGradient id="${glassId}" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0" stop-color="#2b3f55"/>
+                <stop offset="1" stop-color="#0c151f"/>
+              </linearGradient>
+              <filter id="${shadowId}" x="-40%" y="-40%" width="180%" height="180%">
+                <feGaussianBlur stdDeviation="1.5"/>
+              </filter>
+            </defs>
+            <rect x="15" y="7" width="18" height="34" rx="5.5" fill="#000" opacity="0.42" filter="url(#${shadowId})"/>
+            <rect x="12" y="10.5" width="3.4" height="2.6" rx="1.2" fill="${shadeHex(color, -0.3)}"/>
+            <rect x="32.6" y="10.5" width="3.4" height="2.6" rx="1.2" fill="${shadeHex(color, -0.3)}"/>
+            <rect x="15" y="7" width="18" height="34" rx="5.5" fill="url(#${bodyId})"/>
+            <rect x="15" y="7" width="18" height="34" rx="5.5" fill="none" stroke="rgba(0,0,0,0.35)" stroke-width="2.6"/>
+            <rect x="15" y="7" width="18" height="34" rx="5.5" fill="none" stroke="rgba(255,255,255,0.92)" stroke-width="1.3"/>
+            <rect x="17.3" y="16.2" width="13.4" height="19.5" rx="3" fill="rgba(255,255,255,0.2)"/>
+            <rect x="17.3" y="16.2" width="13.4" height="19.5" rx="3" fill="none" stroke="rgba(255,255,255,0.35)" stroke-width="0.8"/>
+            <rect x="20.6" y="20.5" width="7" height="6.4" rx="2" fill="rgba(0,0,0,0.22)"/>
+            <rect x="21.4" y="21.3" width="5.4" height="1.4" rx="0.7" fill="rgba(255,255,255,0.35)"/>
+            <rect x="18.2" y="17.2" width="1.2" height="17.5" rx="0.6" fill="rgba(255,255,255,0.35)"/>
+            <rect x="17.6" y="9.3" width="12.8" height="6.6" rx="2" fill="url(#${glassId})"/>
+            <path d="M18.8 14.6 L22.2 10.2 L24.2 10.2 L20.8 14.6 Z" fill="rgba(255,255,255,0.35)"/>
+            <rect x="18.4" y="36.4" width="11.2" height="3.4" rx="1.5" fill="#111c28"/>
+            <circle cx="17.3" cy="8.2" r="1.15" fill="#fff5c2"/>
+            <circle cx="30.7" cy="8.2" r="1.15" fill="#fff5c2"/>
+          </svg>
+        </div>
+        <div class="bus-badge" style="--bus-color:${escapeHtml(color)}">
+          <span class="bus-route">${escapeHtml(rt.name)}</span><span class="bus-seats">${escapeHtml(seatText)}</span>
+        </div>`;
+    }
+
+    function buildPathMetrics(path) {
+      if (!path || path.length < 2) return null;
+      const cum = [0];
+      let total = 0;
+      for (let i = 1; i < path.length; i++) {
+        total += distMeters(path[i - 1].lng, path[i - 1].lat, path[i].lng, path[i].lat);
+        cum[i] = total;
       }
-      requestAnimationFrame(step);
+      return total > 1 ? { path, cum, total } : null;
+    }
+
+    // 정류장 seq 순서대로 경로 위 위치를 단조 증가로 잡아 왕복 노선의 반대 방향 구간에 잘못 투영되지 않게 한다.
+    function buildStationAnchors(metrics, stations) {
+      if (!metrics || !stations?.length) return null;
+      const ordered = stations
+        .filter(st => st && st.seq != null && Number.isFinite(st.lng) && Number.isFinite(st.lat))
+        .sort((a, b) => Number(a.seq) - Number(b.seq));
+      if (!ordered.length) return null;
+      const idx = {};
+      const along = {};
+      const keys = [];
+      let from = 0;
+      ordered.forEach(st => {
+        let bestI = from;
+        let bestD = Infinity;
+        for (let i = from; i < metrics.path.length; i++) {
+          const d = distMeters(st.lng, st.lat, metrics.path[i].lng, metrics.path[i].lat);
+          if (d < bestD) { bestD = d; bestI = i; }
+        }
+        const key = String(st.seq);
+        idx[key] = bestI;
+        along[key] = metrics.cum[bestI];
+        keys.push(key);
+        from = bestI;
+      });
+      return { idx, along, keys };
+    }
+
+    function stationRange(anchors, stationSeq) {
+      if (!anchors || stationSeq == null) return null;
+      const key = String(stationSeq);
+      if (anchors.idx[key] == null) return null;
+      const pos = anchors.keys.indexOf(key);
+      const prevKey = pos > 0 ? anchors.keys[pos - 1] : key;
+      const nextKey = pos >= 0 && pos < anchors.keys.length - 1 ? anchors.keys[pos + 1] : key;
+      return [
+        Math.max(0, Math.min(anchors.idx[prevKey], anchors.idx[key]) - 2),
+        Math.max(anchors.idx[key], anchors.idx[nextKey]) + 1,
+      ];
+    }
+
+    function projectOnPath(metrics, lng, lat, range) {
+      const { path, cum } = metrics;
+      let lo = 0;
+      let hi = path.length - 2;
+      if (range) {
+        lo = Math.max(0, Math.min(hi, range[0]));
+        hi = Math.max(lo, Math.min(hi, range[1]));
+      }
+      let best = null;
+      for (let i = lo; i <= hi; i++) {
+        const hit = closestPointOnSegment(path[i], path[i + 1], lng, lat);
+        if (best && hit.dist >= best.dist) continue;
+        const segLen = cum[i + 1] - cum[i];
+        const fromStart = distMeters(path[i].lng, path[i].lat, hit.lng, hit.lat);
+        const t = segLen > 0 ? Math.max(0, Math.min(1, fromStart / segLen)) : 0;
+        best = { lng: hit.lng, lat: hit.lat, dist: hit.dist, seg: i, along: cum[i] + segLen * t };
+      }
+      return best;
+    }
+
+    function locateOnPath(metrics, along) {
+      const { cum } = metrics;
+      const d = Math.max(0, Math.min(metrics.total, along));
+      let lo = 0;
+      let hi = cum.length - 1;
+      while (lo + 1 < hi) {
+        const mid = (lo + hi) >> 1;
+        if (cum[mid] <= d) lo = mid;
+        else hi = mid;
+      }
+      return lo;
+    }
+
+    function pointAtDistance(metrics, along) {
+      const { path, cum, total } = metrics;
+      const d = Math.max(0, Math.min(total, along));
+      const i = locateOnPath(metrics, d);
+      const a = path[i];
+      const b = path[i + 1] || path[i];
+      const len = cum[i + 1] - cum[i];
+      const u = len > 0 ? (d - cum[i]) / len : 0;
+      return {
+        lng: a.lng + (b.lng - a.lng) * u,
+        lat: a.lat + (b.lat - a.lat) * u,
+      };
+    }
+
+    // 경로 위 진행 방향(도) — 앞뒤 window m를 함께 봐서 꺾이는 구간에서도 방향이 부드럽게 돈다.
+    function bearingAtDistance(metrics, along, window = BUS_ANIM_BEARING_WINDOW) {
+      const p0 = pointAtDistance(metrics, along - window);
+      const p1 = pointAtDistance(metrics, along + window);
+      if (distMeters(p0.lng, p0.lat, p1.lng, p1.lat) >= 0.5) {
+        return bearingBetween(p0.lng, p0.lat, p1.lng, p1.lat);
+      }
+      const i = locateOnPath(metrics, along);
+      const a = metrics.path[i];
+      const b = metrics.path[i + 1] || metrics.path[i];
+      return bearingBetween(a.lng, a.lat, b.lng, b.lat);
+    }
+
+    function locateBusTarget(metrics, anchors, bus) {
+      if (!metrics) return null;
+      const hit = projectOnPath(metrics, bus.lng, bus.lat, stationRange(anchors, bus.stationSeq));
+      if (!hit || hit.dist > BUS_ANIM_MAX_OFF_PATH) return null;
+      return {
+        lng: hit.lng,
+        lat: hit.lat,
+        along: hit.along,
+        bearing: bearingAtDistance(metrics, hit.along),
+      };
+    }
+
+    function easeInOutCubic(t) {
+      return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+    }
+
+    function cancelRouteAnims(s) {
+      if (!s?.anims) return;
+      Object.values(s.anims).forEach(id => cancelAnimationFrame(id));
+      s.anims = {};
+    }
+
+    // 이전 위치 → 새 위치로 노선 경로를 따라 easing 이동. 너무 먼 이동·역방향·초기 로드는 즉시 스냅.
+    function animateBusMarker(s, plateNo, marker, target, fallback) {
+      if (s.anims[plateNo]) {
+        cancelAnimationFrame(s.anims[plateNo]);
+        delete s.anims[plateNo];
+      }
+      let rotEl = marker.getElement()?.querySelector('.bus-marker');
+      const apply = (lng, lat, bearing, along) => {
+        marker.setLatLng([lat, lng]);
+        if (!rotEl) rotEl = marker.getElement()?.querySelector('.bus-marker');
+        if (rotEl) rotEl.style.transform = `rotate(${bearing}deg)`;
+        s.busPos[plateNo] = { lng, lat, bearing, along };
+      };
+      const metrics = s.pathMetrics;
+      const prev = s.busPos[plateNo];
+
+      if (!target || !metrics || !prev || prev.along == null) {
+        if (target) {
+          apply(target.lng, target.lat, target.bearing, target.along);
+        } else {
+          // 경로를 쓸 수 없으면 API가 준 원래 위치·방향으로 바로 이동
+          apply(fallback.lng, fallback.lat, fallback.bearing, null);
+        }
+        return;
+      }
+
+      const delta = target.along - prev.along;
+      const straight = distMeters(prev.lng, prev.lat, target.lng, target.lat);
+      const reverse = delta < -2;
+      const tooFar = delta > BUS_ANIM_MAX_DIST
+        || delta > straight * BUS_ANIM_MAX_RATIO + BUS_ANIM_RATIO_SLACK;
+      if (reverse || tooFar || delta < BUS_ANIM_MIN_DIST) {
+        apply(target.lng, target.lat, target.bearing, target.along);
+        return;
+      }
+
+      const fromAlong = prev.along;
+      const duration = Math.max(700, Math.min(2200, 550 + straight * 1.2));
+      const start = performance.now();
+      const step = (now) => {
+        const t = Math.min((now - start) / duration, 1);
+        if (t >= 1) {
+          delete s.anims[plateNo];
+          apply(target.lng, target.lat, target.bearing, target.along);
+          return;
+        }
+        const along = fromAlong + delta * easeInOutCubic(t);
+        const p = pointAtDistance(metrics, along);
+        apply(p.lng, p.lat, bearingAtDistance(metrics, along), along);
+        s.anims[plateNo] = requestAnimationFrame(step);
+      };
+      s.anims[plateNo] = requestAnimationFrame(step);
     }
 
     async function updateBuses(rt) {
@@ -1719,8 +2001,11 @@
         if (cntEl) cntEl.textContent = `${data.count ?? 0}대`;
 
         if (data.rateLimited || data.authError || data.error) {
+          cancelRouteAnims(s);
           Object.values(s.markers).forEach(m => m.remove());
           s.markers = {};
+          s.busPos = {};
+          s.busSeats = {};
           return {
             count: 0,
             apiError: data.error
@@ -1735,31 +2020,40 @@
         const nextPrev = {};
         (data.buses || []).forEach(b => {
           seen.add(b.plateNo);
-          const label = b.remainSeat >= 0 ? `${rt.name} ${b.remainSeat}석` : rt.name;
+          const seatText = b.remainSeat >= 0 ? `${b.remainSeat}석` : '';
+          s.busSeats[b.plateNo] = seatText;
           const bearing = resolveBearing(rt, b);
           nextPrev[b.plateNo] = { lng: b.lng, lat: b.lat, bearing };
+          const target = locateBusTarget(s.pathMetrics, s.stationAnchors, b);
           if (s.markers[b.plateNo]) {
-            animateMarker(s.markers[b.plateNo], [b.lat, b.lng]);
-            const el = s.markers[b.plateNo].getElement();
-            const iconEl = el?.querySelector('.bus-marker');
-            const labelEl = el?.querySelector('.bus-label');
-            if (iconEl) iconEl.style.transform = `rotate(${bearing}deg)`;
-            if (labelEl) labelEl.textContent = label;
+            animateBusMarker(s, b.plateNo, s.markers[b.plateNo], target, { lng: b.lng, lat: b.lat, bearing });
+            const seatsEl = s.markers[b.plateNo].getElement()?.querySelector('.bus-seats');
+            if (seatsEl) seatsEl.textContent = seatText;
           } else {
+            const place = target || { lng: b.lng, lat: b.lat, bearing };
             const icon = L.divIcon({
               className: '',
-              html: busIconHtml(rt.color, label, bearing),
-              iconSize: [28, 40],
-              iconAnchor: [14, 20],
+              html: busIconHtml(rt, seatText, place.bearing),
+              iconSize: [48, 56],
+              iconAnchor: [24, 28],
             });
-            const m = L.marker([b.lat, b.lng], { icon });
+            const m = L.marker([place.lat, place.lng], { icon });
             if (s.visible) m.addTo(map);
             s.markers[b.plateNo] = m;
+            s.busPos[b.plateNo] = {
+              lng: place.lng, lat: place.lat, bearing: place.bearing, along: target?.along ?? null,
+            };
           }
         });
         s.prevPos = nextPrev;
         Object.keys(s.markers).forEach(p => {
-          if (!seen.has(p)) { s.markers[p].remove(); delete s.markers[p]; }
+          if (!seen.has(p)) {
+            if (s.anims[p]) { cancelAnimationFrame(s.anims[p]); delete s.anims[p]; }
+            s.markers[p].remove();
+            delete s.markers[p];
+            delete s.busPos[p];
+            delete s.busSeats[p];
+          }
         });
         return { count: data.count ?? 0 };
       } catch (e) {
